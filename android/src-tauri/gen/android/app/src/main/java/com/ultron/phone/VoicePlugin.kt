@@ -33,13 +33,13 @@ import java.util.concurrent.ConcurrentHashMap
 
 @InvokeArg
 class ListenArgs {
-    var lang: String = "en-US"
+    var lang: String = "ja-JP"
 }
 
 @InvokeArg
 class SpeakArgs {
     var text: String = ""
-    var lang: String = "en-US"
+    var lang: String = "ja-JP"
 }
 
 @InvokeArg
@@ -70,6 +70,9 @@ class VoicePlugin(private val activity: Activity) : Plugin(activity) {
     override fun load(webView: WebView) {
         tts = TextToSpeech(activity) { status ->
             ttsReady = status == TextToSpeech.SUCCESS
+            if (ttsReady) {
+                tts?.language = Locale.JAPAN
+            }
             tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(id: String) {}
                 override fun onDone(id: String) { speaking.remove(id)?.resolve() }
@@ -97,6 +100,7 @@ class VoicePlugin(private val activity: Activity) : Plugin(activity) {
 
     private fun startListening(invoke: Invoke) {
         val args = invoke.parseArgs(ListenArgs::class.java)
+        val lang = args.lang.ifBlank { "ja-JP" }
         activity.runOnUiThread {
             if (!SpeechRecognizer.isRecognitionAvailable(activity)) {
                 invoke.reject("This phone has no speech recognizer")
@@ -107,7 +111,7 @@ class VoicePlugin(private val activity: Activity) : Plugin(activity) {
                 answer(pending, "") // a newer listen replaces it
             }
             pending = invoke
-            begin(invoke, args.lang)
+            begin(invoke, lang)
         }
     }
 
@@ -170,6 +174,7 @@ class VoicePlugin(private val activity: Activity) : Plugin(activity) {
         r.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, lang)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
         })
     }
@@ -182,7 +187,8 @@ class VoicePlugin(private val activity: Activity) : Plugin(activity) {
             invoke.reject("Text-to-speech is not ready")
             return
         }
-        t.language = Locale.forLanguageTag(args.lang)
+        val lang = args.lang.ifBlank { "ja-JP" }
+        t.language = Locale.forLanguageTag(lang)
         val id = UUID.randomUUID().toString()
         speaking[id] = invoke
         t.speak(args.text, TextToSpeech.QUEUE_ADD, null, id)
