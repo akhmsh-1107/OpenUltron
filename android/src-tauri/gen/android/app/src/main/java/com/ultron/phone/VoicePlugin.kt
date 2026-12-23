@@ -66,12 +66,20 @@ class VoicePlugin(private val activity: Activity) : Plugin(activity) {
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private val speaking = ConcurrentHashMap<String, Invoke>()
+    // speak calls that arrive before the engine finishes initializing;
+    // rejecting them made the first reply silent.
+    private val waitingToSpeak = mutableListOf<Pair<Invoke, SpeakArgs>>()
 
     override fun load(webView: WebView) {
         tts = TextToSpeech(activity) { status ->
             ttsReady = status == TextToSpeech.SUCCESS
             if (ttsReady) {
-                tts?.language = Locale.JAPAN
+                applyLanguage(Locale.JAPAN)
+                val queued = synchronized(waitingToSpeak) { waitingToSpeak.toList().also { waitingToSpeak.clear() } }
+                queued.forEach { (invoke, args) -> speakNow(invoke, args) }
+            } else {
+                val queued = synchronized(waitingToSpeak) { waitingToSpeak.toList().also { waitingToSpeak.clear() } }
+                queued.forEach { (invoke, _) -> invoke.reject("Text-to-speech is not available") }
             }
             tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(id: String) {}
@@ -179,19 +187,45 @@ class VoicePlugin(private val activity: Activity) : Plugin(activity) {
         })
     }
 
+    /** Set the voice language, falling back to Japanese, then the device default. */
+    private fun applyLanguage(wanted: Locale) {
+        val t = tts ?: return
+        val result = t.setLanguage(wanted)
+        if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
+            val fallback = t.setLanguage(Locale.JAPAN)
+            if (fallback == TextToSpeech.LANG_MISSING_DATA || fallback == TextToSpeech.LANG_NOT_SUPPORTED) {
+                t.setLanguage(Locale.getDefault())
+            }
+        }
+    }
+
     @Command
     fun speak(invoke: Invoke) {
         val args = invoke.parseArgs(SpeakArgs::class.java)
+        if (tts == null || !ttsReady) {
+            synchronized(waitingToSpeak) { waitingToSpeak.add(invoke to args) }
+            return
+        }
+        speakNow(invoke, args)
+    }
+
+    private fun speakNow(invoke: Invoke, args: SpeakArgs) {
         val t = tts
         if (t == null || !ttsReady) {
             invoke.reject("Text-to-speech is not ready")
             return
         }
+        // Japanese text must go to a Japanese voice whatever lang the page
+        // asked for: an English voice reads it as silence.
+        val japanese = args.text.any { it in '\u3040'..'\u30ff' || it in '\u3400'..'\u9fff' }
         val lang = args.lang.ifBlank { "ja-JP" }
-        t.language = Locale.forLanguageTag(lang)
+        applyLanguage(if (japanese) Locale.JAPAN else Locale.forLanguageTag(lang))
         val id = UUID.randomUUID().toString()
         speaking[id] = invoke
-        t.speak(args.text, TextToSpeech.QUEUE_ADD, null, id)
+        if (t.speak(args.text, TextToSpeech.QUEUE_ADD, null, id) == TextToSpeech.ERROR) {
+            speaking.remove(id)
+            invoke.reject("Text-to-speech could not speak")
+        }
     }
 
     @Command
@@ -203,6 +237,10 @@ class VoicePlugin(private val activity: Activity) : Plugin(activity) {
         tts?.stop()
         speaking.values.forEach { it.resolve() }
         speaking.clear()
+        synchronized(waitingToSpeak) {
+            waitingToSpeak.forEach { (invoke, _) -> invoke.resolve() }
+            waitingToSpeak.clear()
+        }
         invoke.resolve()
     }
 
