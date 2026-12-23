@@ -16,6 +16,16 @@ export const FREE: Provider[] = ['nvidia', 'openrouter', 'google'];
 export type AiKeys = VaultPcKeys;
 export type Route = { name: string; url: string; key: string; body: Record<string, unknown> } | { name: 'Gemma' };
 
+const JA_RULE = 'Always respond in natural, concise Japanese unless the user explicitly asks for another language.';
+
+function withJapanese(messages: Msg[]): Msg[] {
+  const idx = messages.findIndex((m) => m.role === 'system');
+  if (idx >= 0) {
+    return messages.map((m, i) => (i === idx ? { ...m, content: `${m.content}\n\n${JA_RULE}` } : m));
+  }
+  return [{ role: 'system', content: JA_RULE }, ...messages];
+}
+
 // Checked 2026-12-21. The free ones are tried in this order. `sees`: the ones for pictures.
 // reasoning_effort none: answer now instead of thinking silently first.
 // `drives`: the ones that find their way around a phone for Pilot (tested 2026-12-22; the light ones tap at random).
@@ -119,8 +129,9 @@ export const cloudNames = (link: PhoneLink, pc: AiKeys = pcKeys()): string[] => 
 /** Everything that may answer, in the order to try it. Your own key wins over the PC's. Never a paid AI you didn't switch on. */
 export function routes(link: PhoneLink, pc: AiKeys, messages: Msg[], image: string | null, gemma: boolean, extra: object = {}, pilot = false): Route[] {
   const cloud: Route[] = [];
+  const jaMessages = withJapanese(messages);
   const add = (name: string, o: Other, more: object = {}) => {
-    const body: Record<string, unknown> = { ...extra, ...more, model: o.model, messages: withImage(messages, image) };
+    const body: Record<string, unknown> = { ...extra, ...more, model: o.model, messages: withImage(jaMessages, image) };
     if (/^https:\/\/api\.(anthropic|openai)\.com\//.test(o.base)) {
       // Their new models refuse a temperature, and count silent thinking as length.
       delete body.temperature;
@@ -210,9 +221,10 @@ async function* web(url: string, key: string, body: string, signal: AbortSignal)
 
 /** Gemma's request: the rules, the talk so far (its memory is small: the last 8 lines), the question. */
 export function gemmaArgs(messages: Msg[], image: string | null) {
-  const talk = messages.filter((m) => m.role !== 'system');
+  const jaMessages = withJapanese(messages);
+  const talk = jaMessages.filter((m) => m.role !== 'system');
   return {
-    system: messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n'),
+    system: jaMessages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n'),
     turns: talk.slice(-9, -1).map((m) => ({ role: m.role, text: m.content })),
     ask: talk[talk.length - 1]?.content ?? '',
     image: image ? image.slice(image.indexOf(',') + 1) : '',
@@ -231,6 +243,60 @@ export async function* answer(route: Route, messages: Msg[], image: string | nul
     for await (const line of NO_CORS.test(route.url)
       ? native('cloud', { url: route.url, key: route.key, body }, both)
       : web(route.url, route.key, body, both)) {
+      const text = sseText(line);
+      if (!text) continue;
+      clearTimeout(timer);
+      yield text;
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** An error's own words. Android's plugins reject with an object that isn't an Error: String() of it says nothing. */
+export const errorText = (e: unknown): string => String((e as Error)?.message ?? e);
+
+/** Why it didn't answer, in words that say what to do. */
+export function why(name: string, e: unknown): string {
+  const m = errorText(e);
+  if (/^40[13]$/.test(m) || (name === 'Google' && m === '400')) return `${name} didn’t accept the key. Copy it again, or make a new one. A brand-new key can take a minute to start working.`;
+  if (/^4(00|29)$/.test(m) && /^(Claude|OpenAI)$/.test(name)) return `${name} refused. Check that you have enough credits there, then try again.`;
+  if (m === '402') return `${name} says this key is out of credit.`;
+  if (m === '429') return `${name}’s limit is used up for now. Try again later, or add another key.`;
+  if (/^4\d\d$/.test(m)) return `${name} didn’t understand the request (${m}).`;
+  if (/^5\d\d$|slow|Timeout/i.test(m)) return `${name} is busy right now. Try again in a moment.`;
+  if (/fetch|network|UnknownHost|Connect|Socket/i.test(m)) return `${name} can’t be reached. Check your internet.`;
+  return m.startsWith(name) ? m : `${name} didn’t answer (${m}).`;
+}
+
+/** Try a new key with a tiny question. Returns '' when it works, else what to do. */
+export async function tryKey(link: PhoneLink, p: Provider, key: string): Promise<string> {
+  const ask = [{ role: 'user', content: 'Say OK.' }];
+  const [route] = routes({ ...link, cloudKey: '', nvidia: '', openrouter: '', google: '', claude: '', openai: '', [p]: key, off: [], paid: FREE.includes(p) ? '' : (p as Paid) }, {}, ask, null, false, { max_tokens: 8 });
+  try {
+    for await (const _ of answer(route, ask, null, AbortSignal.timeout(25_000))) break;
+    return '';
+  } catch (e) {
+    // The free limit or a busy moment: the key itself is fine.
+    return /^(429|5\d\d)$/.test((e as Error).message) ? '' : why(CLOUDS[p].name, e);
+  }
+}
+
+// ---------------------------------------------------------------------- gemma
+export type GemmaState = { state: 'none' | 'loading' | 'waiting' | 'checking' | 'ready' | 'failed'; done: number; lowMemory: boolean };
+export const gemmaState = (): Promise<GemmaState> =>
+  invoke<GemmaState>('plugin:ultronbrain|gemmastatus').catch(() => ({ state: 'none', done: 0, lowMemory: false }) as GemmaState);
+/** Load Gemma before you ask, when it is the one that will answer. */
+export async function warmGemma(link: PhoneLink): Promise<void> {
+  const g = await gemmaState();
+  if (g.state !== 'ready' || g.lowMemory) return;
+  if (link.gemmaFirst || !navigator.onLine || !cloudNames(link).length) await invoke('plugin:ultronbrain|gemmawarm').catch(() => undefined);
+}
+export const gemmaGet = (): Promise<void> => invoke('plugin:ultronbrain|gemmaget');
+export const gemmaDelete = (): Promise<void> => invoke('plugin:ultronbrain|gemmadelete');
+export const openKeyPage = (page: Provider | 'star'): Promise<void> => invoke('plugin:ultronbrain|open', { page });
+export const pasteKey = async (): Promise<string> => (await invoke<{ text?: string }>('plugin:ultronbrain|paste')).text ?? '';
+ey, body, both)) {
       const text = sseText(line);
       if (!text) continue;
       clearTimeout(timer);
