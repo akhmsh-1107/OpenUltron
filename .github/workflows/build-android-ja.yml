@@ -2,6 +2,12 @@ name: Build Android APK (Japanese)
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'frontend/**'
+      - 'android/**'
+      - '.github/workflows/build-android-ja.yml'
 
 jobs:
   build-android:
@@ -16,7 +22,7 @@ jobs:
           node-version: 22
 
       - name: Setup npm 11
-        run: npm install -g npm@11
+        run: npm install -g npm@11.19.0
 
       - name: Setup Java (JDK 17)
         uses: actions/setup-java@v4
@@ -24,34 +30,39 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Install Android NDK
+      # Official build (android/README.md): SDK platform 35, NDK 27.
+      # app/build.gradle.kts compiles against SDK 37, so install that too
+      # when the runner image does not already carry it.
+      - name: Install Android SDK platforms and NDK 27
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;26.3.11579264"
-          echo "NDK_HOME=$ANDROID_HOME/ndk/26.3.11579264" >> $GITHUB_ENV
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37" || true
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> $GITHUB_ENV
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/27.2.12479018" >> $GITHUB_ENV
 
       - name: Setup Rust & Android target
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
 
-      - name: Install Tauri CLI
-        run: cargo install tauri-cli --locked
-
-      - name: Build Frontend
+      # Keep the frontend this build just made: it carries the Japanese
+      # reply rule (frontend/src/lib/brain.ts) and the ja-JP voice routing
+      # (frontend/src/lib/phone.ts). Replacing dist with the PC server's
+      # static files would ship an APK without either.
+      - name: Build Frontend (Tauri)
         working-directory: frontend
         run: |
           npm ci
-          npm run build
-          rm -rf dist
-          cp -r ../src/ultron/server/static dist
+          npm run build:tauri
 
       - name: Build Android APK (arm64 debug)
         working-directory: android
-        run: cargo tauri android build --apk --target aarch64 --debug
+        run: ../frontend/node_modules/.bin/tauri android build --apk --debug --target aarch64
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: ultron-ja-arm64-apk
           path: android/src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
