@@ -13,7 +13,10 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
+
+      - name: Setup npm 11
+        run: npm install -g npm@11
 
       - name: Setup Java (JDK 17)
         uses: actions/setup-java@v4
